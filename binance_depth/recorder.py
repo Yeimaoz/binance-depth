@@ -26,6 +26,45 @@ _DEFAULT_WS_BASE = "wss://fstream.binance.com/ws"
 _CLEANUP_INTERVAL_S = 3600  # prune retention hourly
 
 
+def validate_book(bids: list[list[float]], asks: list[list[float]]) -> bool:
+    """Return True iff the snapshot satisfies all book invariants.
+
+    Args:
+        bids: list of ``[price, qty]`` levels, best bid first.
+        asks: list of ``[price, qty]`` levels, best ask first.
+
+    Invariants checked:
+    1. Both sides non-empty.
+    2. All quantities > 0 (no stale zero-qty deletions from diff stream).
+    3. Bids sorted descending by price (best bid first).
+    4. Asks sorted ascending by price (best ask first).
+    5. No duplicate price on the same side.
+    6. best_bid < best_ask (no crossed book).
+    """
+    if not bids or not asks:
+        return False
+    bid_prices = [p for p, _ in bids]
+    ask_prices = [p for p, _ in asks]
+    # All qty > 0
+    if any(q <= 0 for _, q in bids) or any(q <= 0 for _, q in asks):
+        return False
+    # Bids descending
+    if bid_prices != sorted(bid_prices, reverse=True):
+        return False
+    # Asks ascending
+    if ask_prices != sorted(ask_prices):
+        return False
+    # No duplicates per side
+    if len(bid_prices) != len(set(bid_prices)):
+        return False
+    if len(ask_prices) != len(set(ask_prices)):
+        return False
+    # No crossed book
+    if bid_prices[0] >= ask_prices[0]:
+        return False
+    return True
+
+
 class DepthRecorder:
     """Records @depth20@100ms snapshots for a set of symbols to parquet.
 
@@ -60,46 +99,11 @@ class DepthRecorder:
         self._last_cleanup = time.time()
         self.invalid_count = {s: 0 for s in self.symbols}
 
-    @staticmethod
-    def _validate_book(bids: list[list[float]], asks: list[list[float]]) -> bool:
-        """Return True iff the snapshot satisfies all book invariants.
-
-        Invariants checked:
-        1. Both sides non-empty.
-        2. All quantities > 0 (no stale zero-qty deletions from diff stream).
-        3. Bids sorted descending by price (best bid first).
-        4. Asks sorted ascending by price (best ask first).
-        5. No duplicate price on the same side.
-        6. best_bid < best_ask (no crossed book).
-        """
-        if not bids or not asks:
-            return False
-        bid_prices = [p for p, _ in bids]
-        ask_prices = [p for p, _ in asks]
-        # All qty > 0
-        if any(q <= 0 for _, q in bids) or any(q <= 0 for _, q in asks):
-            return False
-        # Bids descending
-        if bid_prices != sorted(bid_prices, reverse=True):
-            return False
-        # Asks ascending
-        if ask_prices != sorted(ask_prices):
-            return False
-        # No duplicates per side
-        if len(bid_prices) != len(set(bid_prices)):
-            return False
-        if len(ask_prices) != len(set(ask_prices)):
-            return False
-        # No crossed book
-        if bid_prices[0] >= ask_prices[0]:
-            return False
-        return True
-
     def _on_depth(self, symbol: str, data: dict) -> None:
         ts = int(time.time() * 1000)
         bids = [[float(p), float(q)] for p, q in (data.get("b", []) or [])[:20]]
         asks = [[float(p), float(q)] for p, q in (data.get("a", []) or [])[:20]]
-        if not self._validate_book(bids, asks):
+        if not validate_book(bids, asks):
             self.invalid_count[symbol] += 1
             if self.invalid_count[symbol] % 100 == 1:
                 best_bid = bids[0][0] if bids else None

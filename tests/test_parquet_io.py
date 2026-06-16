@@ -22,10 +22,23 @@ def test_roundtrip_schema(tmp_path):
     out = list(tmp_path.rglob("*.parquet"))
     assert len(out) == 1
     df = pd.read_parquet(out[0])
-    # byte-compat (case A): 5 logical cols; __index_level_0__ tolerated (pandas index)
-    for col in ["timestamp_ms", "bids", "asks", "bid_depth", "ask_depth"]:
+    expected = ["timestamp_ms", "bids", "asks", "bid_depth", "ask_depth"]
+    for col in expected:
         assert col in df.columns
     assert str(df["timestamp_ms"].dtype) == "int64"
+
+
+def test_written_schema_has_no_index_residue(tmp_path):
+    """index=False -> exactly the 5 logical cols, no __index_level_0__ residue."""
+    import pyarrow.parquet as pq
+
+    write_depth_parquet({"BTCUSDT": [_row(1_700_000_000_000)]}, tmp_path)
+    out = next(iter(tmp_path.rglob("*.parquet")))
+    # Inspect the physical parquet schema (pyarrow), not the pandas frame —
+    # __index_level_0__ would show up as a real column here if present.
+    names = pq.read_schema(out).names
+    assert set(names) == {"timestamp_ms", "bids", "asks", "bid_depth", "ask_depth"}
+    assert not any(n.startswith("__index_level_") for n in names)
 
 
 def test_atomic_no_orphan_on_success(tmp_path):

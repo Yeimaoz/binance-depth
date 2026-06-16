@@ -5,8 +5,8 @@ write_depth_parquet: buffer dict[symbol -> list[row]] -> <root>/<symbol>/<YYYY-M
     file already exists), atomic tmp+rename.
   - corrupt existing -> .parquet.corrupt-<ts> sidecar (preserve, don't overwrite).
   - write failure -> re-queue rows in-place, bounded to newest _MAX_BUFFER (OOM guard).
-  - NOTE: does NOT reset_index -> emitted parquet carries pandas __index_level_0__
-    (byte-compat with pre-existing files; cleanup is a future fast-follow).
+  - writes with index=False -> emitted parquet carries only the 5 logical columns
+    (no pandas __index_level_0__ residue).
 
 prune_old: delete files whose timestamp_ms.max() < now - retention_days.
 """
@@ -74,9 +74,11 @@ def write_depth_parquet(buffer: dict[str, list[dict]], root: Path) -> int:
 
                     group = group.drop_duplicates(subset=["timestamp_ms"], keep="last")
 
-                # Atomic write: tmp + rename
+                # Atomic write: tmp + rename. index=False drops the pandas
+                # RangeIndex so the emitted parquet carries only the 5 logical
+                # columns (no __index_level_0__ residue).
                 tmp_path = out_path.with_suffix(".tmp.parquet")
-                group.to_parquet(tmp_path, compression="zstd")
+                group.to_parquet(tmp_path, compression="zstd", index=False)
                 tmp_path.replace(out_path)  # atomic on the same filesystem
 
             total += len(rows)
