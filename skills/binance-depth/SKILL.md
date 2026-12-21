@@ -30,7 +30,7 @@ levels) for a set of Binance USDM-Futures symbols.
 ## 2. Install
 
 ```bash
-pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.1.0"
+pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.2.0"
 ```
 
 Dependencies: `websockets`, `pandas`, `pyarrow`.
@@ -104,16 +104,26 @@ WantedBy=multi-user.target
 
 ## 6. Daily rotate / write semantics
 
-- Buffered rows are flushed every `flush_interval` seconds.
-- Rows are grouped by **UTC calendar date** → one file per
-  `<symbol>/<YYYY-MM-DD>.parquet`.
-- On flush, new rows are merged with any existing day file and
-  **de-duplicated on `timestamp_ms`** (`keep="last"`).
+- Buffered rows are flushed every `flush_interval` seconds, in a worker thread
+  (never on a WebSocket message loop).
+- Each flush writes **only its new rows**, as one fragment per symbol and
+  **UTC calendar date**: `<symbol>/<YYYY-MM-DD>.frag-<epoch_ms>-<uuid>.parquet`.
+  It never opens the day file, so its cost does not grow during the day.
+- When the UTC date changes, each finished day's fragments are merged into
+  `<symbol>/<YYYY-MM-DD>.parquet`, **de-duplicated on `timestamp_ms`**
+  (`keep="last"`, later write wins) and time-sorted; the fragments are deleted
+  after the day file is written. The same merge runs on a clean stop (today
+  included) and at startup for days a crashed run left unmerged.
+- ★ **The day in progress has no `<date>.parquet` yet.** Read any day with
+  `binance_depth.read_depth_day(root, symbol, "YYYY-MM-DD")`, which merges the
+  day file and fragments. Do not open `<today>.parquet` by path.
 - Writes are **atomic**: written to `*.tmp.parquet` then renamed into place.
-- A corrupt existing day file is **preserved** as `*.parquet.corrupt-<ts>`
-  (never silently overwritten).
+- An unreadable fragment or day file is **preserved** as
+  `*.parquet.corrupt-<ts>-<id>` (never silently overwritten).
 - On write failure, rows are **re-queued** for the next flush, bounded to the
   newest **50,000** rows per symbol (OOM guard).
+- Stop with SIGTERM (the CLI flushes and merges before exiting). Run **one
+  recorder per data root**.
 
 ## 7. Data schema
 
@@ -125,7 +135,7 @@ WantedBy=multi-user.target
 | `bid_depth`    | `float64`     | sum of bid quantities                                         |
 | `ask_depth`    | `float64`     | sum of ask quantities                                         |
 
-> A pandas `__index_level_0__` column may also be present — **ignore it**.
+> Old day files may also carry a pandas `__index_level_0__` column — **ignore it**.
 
 ## 8. Book invariants (validated; violations dropped + counted)
 

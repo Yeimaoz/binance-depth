@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
 from pathlib import Path
 
 from .recorder import DepthRecorder
@@ -50,6 +51,24 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _run_until_stopped(recorder: DepthRecorder) -> None:
+    """Run the recorder; on SIGTERM stop it cleanly instead of dying mid-write.
+
+    A supervisor stops a service with SIGTERM, whose default action kills the
+    process at once and would skip the final flush. Cancelling the task lets
+    ``run()`` flush and compact first. (Ctrl-C already cancels it.)
+    """
+    task = asyncio.current_task()
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    except (NotImplementedError, RuntimeError):
+        pass  # no signal handlers on this platform/thread: default SIGTERM applies
+    try:
+        await recorder.run()
+    except asyncio.CancelledError:
+        print("binance-depth: stopped", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
 
@@ -62,7 +81,7 @@ def main(argv: list[str] | None = None) -> None:
             retention_days=args.retention_days,
             ws_base=args.ws_base,
         )
-        asyncio.run(recorder.run())
+        asyncio.run(_run_until_stopped(recorder))
 
 
 if __name__ == "__main__":
