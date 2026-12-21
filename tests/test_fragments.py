@@ -184,6 +184,92 @@ def test_compact_sets_aside_a_corrupt_day_file_and_writes_a_new_one(tmp_path):
     assert pd.read_parquet(day_file)["timestamp_ms"].tolist() == [DAY1]
 
 
+def test_a_read_error_that_is_not_corruption_leaves_the_day_file_alone(tmp_path, monkeypatch):
+    """'Too many open files' says nothing about the file. Treating it as corrupt
+    would set a good day file aside and write a new one holding only the
+    fragments."""
+    parquet_io.write_depth_parquet({"BTCUSDT": [_row(DAY1), _row(DAY1 + 100)]}, tmp_path)
+    write_depth_fragments({"BTCUSDT": [_row(DAY1 + 200)]}, tmp_path)
+    day_file = tmp_path / "BTCUSDT" / f"{DAY1_STR}.parquet"
+    real_read = pd.read_parquet
+
+    def flaky_read(path, *a, **kw):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(pd, "read_parquet", flaky_read)
+    assert compact_pending(tmp_path) == (1, 1)  # failed, to be retried
+    monkeypatch.setattr(pd, "read_parquet", real_read)
+
+    assert not list(tmp_path.rglob("*.corrupt-*"))
+    assert len(pd.read_parquet(day_file)) == 2  # untouched
+    assert compact_pending(tmp_path) == (1, 0)  # the retry succeeds
+    assert len(pd.read_parquet(day_file)) == 3
+
+
+def test_a_day_file_with_damaged_contents_counts_as_corrupt(tmp_path):
+    """pyarrow reports some damage as an OSError of its own (no errno)."""
+    parquet_io.write_depth_parquet({"BTCUSDT": [_row(DAY1)]}, tmp_path)
+    day_file = tmp_path / "BTCUSDT" / f"{DAY1_STR}.parquet"
+    raw = day_file.read_bytes()
+    day_file.write_bytes(raw[:60] + b"\xff" * 40 + raw[100:])
+    write_depth_fragments({"BTCUSDT": [_row(DAY1 + 100)]}, tmp_path)
+
+    assert compact_day(tmp_path, "BTCUSDT", DAY1_STR) == 1
+
+    assert len(list(tmp_path.rglob("*.corrupt-*"))) == 1
+
+
+def test_compact_reports_rows_in_and_out(tmp_path, capsys):
+    write_depth_fragments({"BTCUSDT": [_row(DAY1), _row(DAY1 + 100)]}, tmp_path)
+    write_depth_fragments({"BTCUSDT": [_row(DAY1 + 100)]}, tmp_path)
+
+    compact_day(tmp_path, "BTCUSDT", DAY1_STR)
+
+    assert "3 rows in -> 2 rows (1 duplicate timestamps dropped)" in capsys.readouterr().out
+
+
+def test_read_depth_day_is_complete_when_a_merge_lands_mid_read(tmp_path, monkeypatch):
+    """Rows move from fragments into the day file. Reading the day file first
+    and the fragments second can miss rows that moved in between."""
+    parquet_io.write_depth_parquet({"BTCUSDT": [_row(DAY1)]}, tmp_path)
+    write_depth_fragments({"BTCUSDT": [_row(DAY1 + 100), _row(DAY1 + 200)]}, tmp_path)
+    real_list = parquet_io.list_fragments
+    merged_once = []
+
+    def list_then_merge(root, symbol, date_str):
+        found = real_list(root, symbol, date_str)
+        if not merged_once:  # a merge runs right after the reader lists the fragments
+            merged_once.append(True)
+            monkeypatch.setattr(parquet_io, "list_fragments", real_list)
+            compact_day(root, symbol, date_str)
+        return found
+
+    monkeypatch.setattr(parquet_io, "list_fragments", list_then_merge)
+
+    df = read_depth_day(tmp_path, "BTCUSDT", DAY1_STR)
+
+    assert df["timestamp_ms"].tolist() == [DAY1, DAY1 + 100, DAY1 + 200]
+
+
+def test_stale_tmp_files_are_removed_and_fresh_ones_kept(tmp_path):
+    import os
+    import time
+
+    from binance_depth.parquet_io import remove_stale_tmp
+
+    d = tmp_path / "BTCUSDT"
+    d.mkdir(parents=True)
+    dead = d / f"{DAY1_STR}.aaaaaaaa.tmp.parquet"
+    live = d / f"{DAY1_STR}.bbbbbbbb.tmp.parquet"
+    for f in (dead, live):
+        f.write_bytes(b"x")
+    two_days_ago = time.time() - 2 * 86_400
+    os.utime(dead, (two_days_ago, two_days_ago))
+
+    assert remove_stale_tmp(tmp_path) == 1
+    assert not dead.exists() and live.exists()
+
+
 def test_compact_changes_nothing_if_a_corrupt_day_file_cannot_be_set_aside(
     tmp_path, monkeypatch
 ):

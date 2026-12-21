@@ -103,7 +103,7 @@ python -m binance_depth compact --data-root ./depth --before 2026-06-17
 
 | column           | dtype          | meaning                                                        |
 |------------------|----------------|----------------------------------------------------------------|
-| `timestamp_ms`   | `int64`        | local receive time (ms, UTC) — **not** exchange event time     |
+| `timestamp_ms`   | `int64`        | local receive time (ms, UTC) — **not** exchange event time; unique per symbol (see below) |
 | `bids`           | string (JSON)  | top-20 `[[price, qty], ...]`, descending price; `json.loads` it |
 | `asks`           | string (JSON)  | top-20 `[[price, qty], ...]`, ascending price; `json.loads` it  |
 | `bid_depth`      | `float64`      | sum of bid quantities in the snapshot                          |
@@ -111,6 +111,11 @@ python -m binance_depth compact --data-root ./depth --before 2026-06-17
 
 > Older day files may also carry a pandas `__index_level_0__` column — ignore
 > it; it carries no information beyond the row order.
+
+`timestamp_ms` is also the key rows are de-duplicated on, so it is kept
+unique per symbol: a snapshot handled in the same millisecond as the previous
+one is stamped 1 ms later. Day files written before 0.2.1 may be missing
+snapshots that shared a millisecond.
 
 ## Book invariants
 
@@ -142,9 +147,11 @@ counted in `recorder.invalid_count[symbol]`) unless **all** hold:
   failed merge is retried, after 30s at first and at most every 10 minutes.
   This is the one step whose cost grows with the day's size; it runs once per
   day, in a worker thread, one symbol after another.
-- **Atomic writes, nothing overwritten blind.** Every file is written via
-  tmp + rename. An unreadable fragment or day file is preserved as a
-  `.parquet.corrupt-<ts>-<id>` sidecar rather than overwritten. The rows of a
+- **Durable, atomic writes; nothing overwritten blind.** Every file is
+  written to a tmp file, fsynced, then renamed. A fragment or day file whose
+  content is corrupt is preserved as a `.parquet.corrupt-<ts>-<id>` sidecar
+  rather than overwritten; a read that fails for another reason (I/O error,
+  file-descriptor limit, memory) fails the merge, which is retried. The rows of a
   corrupt fragment are missing from the day file; this is logged as
   `ERROR: corrupt fragment`.
 - **Stopping and restarting.** On SIGTERM the CLI writes the buffered rows as
@@ -163,7 +170,9 @@ counted in `recorder.invalid_count[symbol]`) unless **all** hold:
   name is entirely older than the window; no file is opened to decide.
 - **One recorder per data root.** Merging is serialized inside a process, not
   across processes.
-- **Storage scale.** Roughly **~20 GB/year for ~8 symbols** at 10 snapshots/s.
+- **Storage scale.** Tens of MB per symbol per day at 10 snapshots/s: around
+  35 MB averaged over a mixed set of symbols, over 70 MB for the busiest. That
+  is roughly **13 GB per symbol per year**.
   Set `--retention-days` to bound disk usage — pruning is a **delete**
   operation and runs hourly. Without it, files accumulate indefinitely.
 - **Partial book ≠ full book.** Only the top 20 levels are captured.

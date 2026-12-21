@@ -160,7 +160,7 @@ all hold:
 - **No historical source.** Unlike klines (full history) or aggTrades (T+1
   archive), order-book depth is **WS-live-only** — there is no way to recover
   missed time.
-- **Storage scale: ~20 GB / year for ~8 symbols** at 10 snapshots/s.
+- **Storage scale: roughly 13 GB per symbol per year** at 10 snapshots/s (about 35 MB a day on average, over 70 MB for the busiest symbols).
   **Set retention** (`--retention-days`) — without it files accumulate forever
   and will eventually exhaust the disk. Retention pruning is a **delete**
   operation, run hourly.

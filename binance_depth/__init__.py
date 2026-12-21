@@ -15,6 +15,7 @@ from .parquet_io import (
     pending_days,
     prune_old,
     read_depth_day,
+    remove_stale_tmp,
     write_depth_fragments,
     write_depth_parquet,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "compact_pending",
     "pending_days",
     "read_depth_day",
+    "remove_stale_tmp",
     "write_depth_parquet",
     "prune_old",
     "__version__",

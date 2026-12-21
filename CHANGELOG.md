@@ -22,6 +22,29 @@ Fixes from a review of 0.2.0. Upgrade if you run 0.2.0.
 
 ### Fixed
 
+- **Snapshots handled in the same millisecond were merged into one.**
+  `timestamp_ms` is the de-duplication key and was the bare receive time, so
+  two frames that arrived together, or were handled back to back after the
+  event loop had been busy, collapsed into a single row at the daily merge,
+  silently. Each snapshot is now stamped at least 1 ms after the previous one
+  of the same symbol. Day files written by earlier versions may be missing
+  such rows; they cannot be recovered.
+- **Any read error during a merge was treated as a corrupt file.** A passing
+  error such as "too many open files" set a good day file aside and replaced
+  it with one holding only that merge's fragments. Only files whose content
+  is bad are set aside now; other errors fail the day, which is retried.
+- **Writes are fsynced** (file before the rename, directory after). Without
+  it a power loss shortly after the daily merge could leave an empty day file
+  with its fragments already deleted.
+- `read_depth_day` could return a day with rows missing, or report no data,
+  if a merge ran while it was reading. It now reads the fragments before the
+  day file, which is safe in that case.
+- A merge left unfinished at startup was not retried until the next UTC date
+  change. Startup uses the same retried sweep as a date change.
+- The in-memory buffer had no bound while a write was stuck; it is capped,
+  and overflow is logged as an error.
+- `.tmp.parquet` files left by a killed write were never removed. Those
+  older than a day are deleted at startup and hourly.
 - A flush cancelled mid-write returned while its worker thread was still
   writing. The fragment could land after a merge had already listed the
   directory, and the same rows were written a second time. A cancelled flush
@@ -45,6 +68,10 @@ Fixes from a review of 0.2.0. Upgrade if you run 0.2.0.
 - Exit status 1 when the final flush could not write everything.
 - The log marks data loss with `ERROR` (corrupt fragment, buffer overflow,
   unwritten rows at stop) and reports how long each cleanup pass took.
+- Every merge logs rows in, rows out, duplicate timestamps dropped and the
+  time it took. The `slow` tag on merges is gone: a full-day merge takes
+  seconds and that is expected.
+- `remove_stale_tmp`.
 
 ## 0.2.0
 
