@@ -30,7 +30,7 @@ levels) for a set of Binance USDM-Futures symbols.
 ## 2. Install
 
 ```bash
-pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.2.0"
+pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.2.1"
 ```
 
 Dependencies: `websockets`, `pandas`, `pyarrow`.
@@ -112,8 +112,9 @@ WantedBy=multi-user.target
 - When the UTC date changes, each finished day's fragments are merged into
   `<symbol>/<YYYY-MM-DD>.parquet`, **de-duplicated on `timestamp_ms`**
   (`keep="last"`, later write wins) and time-sorted; the fragments are deleted
-  after the day file is written. The same merge runs on a clean stop (today
-  included) and at startup for days a crashed run left unmerged.
+  after the day file is written. The same merge runs in the background at
+  startup for days that ended while the recorder was down. Stopping does
+  **not** merge: it only writes the buffered rows, so a restart is quick.
 - ★ **The day in progress has no `<date>.parquet` yet.** Read any day with
   `binance_depth.read_depth_day(root, symbol, "YYYY-MM-DD")`, which merges the
   day file and fragments. Do not open `<today>.parquet` by path.
@@ -122,8 +123,11 @@ WantedBy=multi-user.target
   `*.parquet.corrupt-<ts>-<id>` (never silently overwritten).
 - On write failure, rows are **re-queued** for the next flush, bounded to the
   newest **50,000** rows per symbol (OOM guard).
-- Stop with SIGTERM (the CLI flushes and merges before exiting). Run **one
-  recorder per data root**.
+- Stop with SIGTERM (the CLI writes the buffered rows, then exits; status 1
+  if that write failed). Run **one recorder per data root**.
+- `ERROR` lines in the log mean data was or may be lost; alert on them.
+- To merge pending fragments by hand, with the recorder stopped:
+  `python -m binance_depth compact --data-root <dir>`.
 
 ## 7. Data schema
 

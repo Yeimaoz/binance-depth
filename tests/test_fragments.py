@@ -138,7 +138,7 @@ def test_compact_is_a_noop_without_fragments(tmp_path):
     assert day_file.stat().st_mtime_ns == before
 
 
-def test_compact_sets_aside_a_corrupt_fragment_and_merges_the_rest(tmp_path):
+def test_compact_sets_aside_a_corrupt_fragment_and_merges_the_rest(tmp_path, capsys):
     write_depth_fragments({"BTCUSDT": [_row(DAY1)]}, tmp_path)
     bad = tmp_path / "BTCUSDT" / f"{DAY1_STR}.frag-0000000000001-bad.parquet"
     bad.write_bytes(b"garbage")
@@ -149,6 +149,26 @@ def test_compact_sets_aside_a_corrupt_fragment_and_merges_the_rest(tmp_path):
     (sidecar,) = tmp_path.rglob("*.corrupt-*")
     assert sidecar.read_bytes() == b"garbage"
     assert list_fragments(tmp_path, "BTCUSDT", DAY1_STR) == []
+    assert "ERROR: corrupt fragment" in capsys.readouterr().out  # the loss is reported
+
+
+def test_compact_fails_the_day_if_a_corrupt_fragment_cannot_be_set_aside(tmp_path, monkeypatch):
+    """The good rows are still merged, but the day is reported as unfinished:
+    the corrupt file is still there and would otherwise be retried silently."""
+    write_depth_fragments({"BTCUSDT": [_row(DAY1)]}, tmp_path)
+    bad = tmp_path / "BTCUSDT" / f"{DAY1_STR}.frag-0000000000001-bad.parquet"
+    bad.write_bytes(b"garbage")
+
+    def no_rename(self, target):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(type(bad), "rename", no_rename)
+
+    assert compact_pending(tmp_path) == (1, 1)
+
+    df = pd.read_parquet(tmp_path / "BTCUSDT" / f"{DAY1_STR}.parquet")
+    assert df["timestamp_ms"].tolist() == [DAY1]
+    assert list_fragments(tmp_path, "BTCUSDT", DAY1_STR) == [bad]
 
 
 def test_compact_sets_aside_a_corrupt_day_file_and_writes_a_new_one(tmp_path):
@@ -217,6 +237,71 @@ def test_read_depth_day_gives_the_same_rows_before_and_after_compaction(tmp_path
 def test_read_depth_day_without_data_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         read_depth_day(tmp_path, "BTCUSDT", DAY1_STR)
+
+
+def test_requeue_past_the_cap_reports_what_it_drops(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(parquet_io, "MAX_BUFFER", 2)
+
+    def boom(self, path, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", boom)
+    buf = {"BTCUSDT": [_row(DAY1), _row(DAY1 + 100), _row(DAY1 + 200)]}
+
+    write_depth_fragments(buf, tmp_path)
+
+    assert [r["timestamp_ms"] for r in buf["BTCUSDT"]] == [DAY1 + 100, DAY1 + 200]
+    assert "dropping 1 oldest" in capsys.readouterr().out
+
+
+def test_prune_goes_by_the_date_in_the_name_without_opening_files(tmp_path):
+    """An old day file is deleted even if unreadable; reading 90 days of files
+    every hour is what this avoids."""
+    old = tmp_path / "BTCUSDT" / f"{DAY1_STR}.parquet"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"not parquet")
+    odd = tmp_path / "BTCUSDT" / "notes.parquet"
+    odd.write_bytes(b"not a day file")
+
+    prune_old(tmp_path, retention_days=30)
+
+    assert not old.exists()
+    assert odd.exists()  # not named for a date: left alone
+
+
+def test_prune_keeps_a_day_until_all_of_it_is_past_the_window(tmp_path):
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+    edge = (now - timedelta(days=30)).strftime("%Y-%m-%d")  # partly inside the window
+    gone = (now - timedelta(days=31)).strftime("%Y-%m-%d")
+    for name in (edge, gone):
+        f = tmp_path / "BTCUSDT" / f"{name}.parquet"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+
+    prune_old(tmp_path, retention_days=30)
+
+    assert [p.stem for p in (tmp_path / "BTCUSDT").glob("*.parquet")] == [edge]
+
+
+def test_prune_removes_old_corrupt_sidecars_and_keeps_fresh_ones(tmp_path):
+    import os
+    import time
+
+    d = tmp_path / "BTCUSDT"
+    d.mkdir(parents=True)
+    old = d / f"{DAY1_STR}.parquet.corrupt-1-aaaaaaaa"
+    fresh = d / f"{DAY1_STR}.parquet.corrupt-2-bbbbbbbb"
+    for f in (old, fresh):
+        f.write_bytes(b"x")
+    long_ago = time.time() - 40 * 86_400
+    os.utime(old, (long_ago, long_ago))
+
+    prune_old(tmp_path, retention_days=30)
+
+    assert not old.exists() and fresh.exists()
 
 
 def test_prune_removes_old_fragments_and_keeps_recent_ones(tmp_path):

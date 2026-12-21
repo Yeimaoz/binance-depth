@@ -84,6 +84,11 @@ def _merge(frames: list[pd.DataFrame]) -> pd.DataFrame:
 def _requeue(buffer: dict[str, list[dict]], symbol: str, rows: list[dict]) -> None:
     """Put ``rows`` back in ``buffer`` after a failed write, newest ``MAX_BUFFER`` kept."""
     if len(rows) > MAX_BUFFER:
+        print(
+            f"  [flush:depth] ERROR: {symbol} dropping {len(rows) - MAX_BUFFER} oldest "
+            f"unwritten rows (buffer cap {MAX_BUFFER}) - these snapshots are lost",
+            flush=True,
+        )
         rows = sorted(rows, key=lambda r: r["timestamp_ms"])[-MAX_BUFFER:]
     buffer[symbol] = rows
 
@@ -178,10 +183,16 @@ def compact_day(root: Path, symbol: str, date_str: str) -> int:
     interruption between the two leaves rows duplicated across both (merged
     away by the next call), never missing.
 
-    An unreadable fragment is set aside as a ``.corrupt-`` sidecar and skipped.
-    An unreadable canonical file is set aside the same way; if that rename
-    fails the call raises ``OSError`` and changes nothing, because writing a
-    new canonical file would destroy the only copy of the old one.
+    An unreadable fragment is set aside as a ``.corrupt-`` sidecar and the
+    rest of the day is still merged: its rows are missing from the day file,
+    which is reported as an ERROR line. An unreadable canonical file is set
+    aside the same way; if that rename fails the call raises ``OSError`` and
+    changes nothing, because writing a new canonical file would destroy the
+    only copy of the old one.
+
+    Raises ``OSError`` after merging if a corrupt fragment could not be set
+    aside or a merged fragment could not be deleted. Those files are still
+    listed as pending, so the caller must treat the day as not finished.
 
     Not safe to run twice at once for the same day: the caller serializes.
     """
@@ -206,6 +217,7 @@ def compact_day(root: Path, symbol: str, date_str: str) -> int:
             out_path.rename(sidecar)  # OSError here aborts: see docstring
 
     consumed: list[Path] = []
+    stuck: list[str] = []  # files that stay on disk as pending fragments
     for fp in frag_paths:
         try:
             frames.append(pd.read_parquet(fp))
@@ -213,32 +225,28 @@ def compact_day(root: Path, symbol: str, date_str: str) -> int:
         except Exception as exc:
             sidecar = _sidecar_path(fp)
             print(
-                f"  [compact:depth] WARNING: corrupt fragment {fp} "
-                f"({type(exc).__name__}: {exc}) - renaming to {sidecar.name}",
+                f"  [compact:depth] ERROR: corrupt fragment {fp} "
+                f"({type(exc).__name__}: {exc}) - its rows are NOT in the day file; "
+                f"renaming to {sidecar.name}",
                 flush=True,
             )
             try:
                 fp.rename(sidecar)
             except OSError as rename_err:
-                print(
-                    f"  [compact:depth] ERROR: could not rename corrupt fragment "
-                    f"{fp}: {rename_err}",
-                    flush=True,
-                )
+                stuck.append(f"could not rename corrupt fragment {fp.name}: {rename_err}")
+
+    if consumed:
+        merged = _merge(frames)
+        _atomic_write(merged, out_path)
+        for fp in consumed:
+            try:
+                fp.unlink()
+            except OSError as unlink_err:
+                stuck.append(f"could not delete merged fragment {fp.name}: {unlink_err}")
+    if stuck:
+        raise OSError("; ".join(stuck))
     if not consumed:
         return 0
-
-    merged = _merge(frames)
-    _atomic_write(merged, out_path)
-    for fp in consumed:
-        try:
-            fp.unlink()
-        except OSError as unlink_err:
-            print(
-                f"  [compact:depth] WARNING: could not delete merged fragment "
-                f"{fp}: {unlink_err}",
-                flush=True,
-            )
 
     elapsed = time.time() - t0
     slow = f" (slow: {elapsed:.1f}s)" if elapsed > SLOW_IO_WARN_S else ""
@@ -381,38 +389,55 @@ def write_depth_parquet(buffer: dict[str, list[dict]], root: Path) -> int:
     return total
 
 
-def prune_old(root: Path, retention_days: int) -> None:
-    """Delete files older than ``retention_days``.
+def _file_date(path: Path) -> str | None:
+    """The ``YYYY-MM-DD`` a day file or fragment is named for, or None."""
+    date_str = path.name.split(_FRAG_MARK, 1)[0] if _FRAG_MARK in path.name else path.stem
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return date_str
 
-    A canonical file goes when its newest row is older than the cutoff; a
-    fragment when its UTC date is before the cutoff's date; a ``.corrupt-``
-    sidecar when it was last modified before the cutoff. In-progress
-    ``.tmp.parquet`` files are never touched.
+
+def prune_old(root: Path, retention_days: int) -> None:
+    """Delete files older than ``retention_days``. Opens no data file.
+
+    A day file or fragment goes when the UTC date in its name is before the
+    date of the cutoff (now minus ``retention_days``), so a day is kept until
+    all of it is older than the window. A ``.corrupt-`` sidecar goes when it
+    was last modified before the cutoff. In-progress ``.tmp.parquet`` files
+    and parquet files not named for a date are never touched.
     """
     root = Path(root)
-    cutoff = int(time.time() * 1000) - retention_days * _MS_PER_DAY
+    t0 = time.time()
+    cutoff = int(t0 * 1000) - retention_days * _MS_PER_DAY
     cutoff_date = datetime.fromtimestamp(cutoff / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
     if not root.exists():
         return
+    scanned = deleted = 0
     for p in root.rglob("*.parquet"):
         if _is_tmp(p):
             continue
+        scanned += 1
+        file_date = _file_date(p)
+        if file_date is None or file_date >= cutoff_date:
+            continue
         try:
-            if _FRAG_MARK in p.name:
-                stale = p.name.split(_FRAG_MARK, 1)[0] < cutoff_date
-            else:
-                df = pd.read_parquet(p, columns=["timestamp_ms"])
-                stale = df["timestamp_ms"].max() < cutoff
-            if stale:
-                p.unlink()
-                print(f"  [cleanup] deleted {p.relative_to(root.parent)}", flush=True)
-        except Exception as e:
-            # Left in place: an unreadable file is not evidence that it is old.
-            print(f"  [cleanup] WARNING: skipped {p}: {type(e).__name__}: {e}", flush=True)
+            p.unlink()
+            deleted += 1
+            print(f"  [cleanup] deleted {p.relative_to(root.parent)}", flush=True)
+        except OSError as e:
+            print(f"  [cleanup] WARNING: could not delete {p}: {e}", flush=True)
     for p in root.rglob("*.corrupt-*"):
+        scanned += 1
         try:
             if p.stat().st_mtime * 1000 < cutoff:
                 p.unlink()
+                deleted += 1
                 print(f"  [cleanup] deleted {p.relative_to(root.parent)}", flush=True)
         except OSError as e:
             print(f"  [cleanup] WARNING: skipped {p}: {e}", flush=True)
+    print(
+        f"  [cleanup] {scanned} files checked, {deleted} deleted, {time.time() - t0:.1f}s",
+        flush=True,
+    )

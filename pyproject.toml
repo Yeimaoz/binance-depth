@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "binance-depth"
-version = "0.2.0"
+version = "0.2.1"
 description = "Generic Binance USDM-Futures order-book depth recorder (@depth20@100ms partial-book snapshots -> parquet) with book-invariant validation, atomic writes, auto-reconnect, rolling retention."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -13,7 +13,7 @@ optional rolling retention.
 ## Install
 
 ```bash
-pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.2.0"
+pip install "binance-depth @ git+https://github.com/Yeimaoz/binance-depth.git@v0.2.1"
 ```
 
 Dependencies: `websockets`, `pandas`, `pyarrow`.
@@ -54,7 +54,8 @@ asyncio.run(recorder.run())
 `run()` never returns under normal operation — it keeps every symbol's WS
 connection alive (auto-reconnecting on drop) until it is cancelled. On
 cancellation (Ctrl-C, or SIGTERM when started from the CLI) it writes what is
-still buffered and merges every pending day before returning.
+still buffered and returns. It does not merge the day in progress: that would
+keep a disconnected process alive while depth goes unrecorded.
 
 ## Reading the data
 
@@ -83,8 +84,13 @@ gives the same rows.
 
 Every flush writes only its new rows, as a new fragment; it never opens the
 day file. Fragments are merged into the day file when the UTC date changes,
-when the recorder is stopped cleanly, and at startup for days a crashed run
-left unmerged.
+and at startup for days that ended while the recorder was not running. To
+merge by hand - only while no recorder is writing to that data root:
+
+```bash
+python -m binance_depth compact --data-root ./depth            # every pending day
+python -m binance_depth compact --data-root ./depth --before 2026-06-17
+```
 
 > **Changed in 0.2.0.** Up to 0.1.x every flush rewrote the whole day file, so
 > `<today>.parquet` always existed but each flush got slower as the day went
@@ -133,15 +139,28 @@ counted in `recorder.invalid_count[symbol]`) unless **all** hold:
   are merged - de-duplicated on `timestamp_ms`, time-sorted - into its day
   file, which is written before the fragments are deleted: an interruption
   can leave rows duplicated for the next merge to remove, never missing. A
-  failed merge is retried every 30s. This is the one step whose cost grows
-  with the day's size; it runs once per day, in a worker thread.
+  failed merge is retried, after 30s at first and at most every 10 minutes.
+  This is the one step whose cost grows with the day's size; it runs once per
+  day, in a worker thread, one symbol after another.
 - **Atomic writes, nothing overwritten blind.** Every file is written via
   tmp + rename. An unreadable fragment or day file is preserved as a
-  `.parquet.corrupt-<ts>-<id>` sidecar rather than overwritten.
-- **Stopping.** The CLI handles SIGTERM by flushing and merging before it
-  exits; give the supervisor's stop timeout room for one merge. After a hard
-  kill only the rows still in memory (at most one flush interval) are lost;
-  the fragments on disk are merged by the next start.
+  `.parquet.corrupt-<ts>-<id>` sidecar rather than overwritten. The rows of a
+  corrupt fragment are missing from the day file; this is logged as
+  `ERROR: corrupt fragment`.
+- **Stopping and restarting.** On SIGTERM the CLI writes the buffered rows as
+  fragments and exits, normally within a second; a repeated SIGTERM is
+  ignored so it cannot cut that write short. Startup connects first and does
+  its housekeeping in the background. The exit status is 1 if the final write
+  failed. After a hard kill the rows still in memory are lost - at most one
+  flush interval when writes were succeeding. Fragments already on disk are
+  never lost: those of earlier days are merged at the next start, today's at
+  the next UTC date change.
+- **What to watch in the log.** `ERROR` lines mean data was or may be lost:
+  `corrupt fragment`, `dropping N oldest unwritten rows` (writes have been
+  failing long enough to fill the 50k-row buffer, about 80 minutes at 10
+  snapshots/s), `stopping with N rows that could not be written`.
+- **Retention goes by file name.** A day is deleted once the UTC date in its
+  name is entirely older than the window; no file is opened to decide.
 - **One recorder per data root.** Merging is serialized inside a process, not
   across processes.
 - **Storage scale.** Roughly **~20 GB/year for ~8 symbols** at 10 snapshots/s.
