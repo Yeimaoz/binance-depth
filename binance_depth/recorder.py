@@ -10,12 +10,13 @@ handing the blocking part to a worker thread:
 
   flush     every ``flush_interval_s``: write the buffered rows as new
             fragment files. Cost depends only on the new rows.
-  rollover  when the UTC date changes: merge the fragments of every finished
-            day into that day's canonical ``<date>.parquet``.
-  cleanup   hourly: prune files past the retention window.
+  rollover  at startup and when the UTC date changes: merge the fragments of
+            every finished day into that day's canonical ``<date>.parquet``.
+  cleanup   at startup and hourly: prune files past the retention window.
 
-A day therefore has no canonical file until it is over (or the recorder is
-stopped cleanly); read it with ``parquet_io.read_depth_day`` meanwhile.
+A day therefore has no canonical file until it is over; read it with
+``parquet_io.read_depth_day`` meanwhile. Stopping only writes what is
+buffered: it does not merge, so a restart costs seconds of data, not a merge.
 
 Use @depth20@100ms (Partial Book Depth Stream), NOT @depth@100ms (Diff Depth
 Stream) which only streams changed levels including zero-qty deletions and
@@ -39,12 +40,14 @@ from .parquet_io import (
     compact_pending,
     pending_days,
     prune_old,
+    remove_stale_tmp,
     write_depth_fragments,
 )
 
 _DEFAULT_WS_BASE = "wss://fstream.binance.com/ws"
 _CLEANUP_INTERVAL_S = 3600  # prune retention hourly
 _ROLLOVER_POLL_S = 30  # how often the UTC date is checked for a day change
+_ROLLOVER_RETRY_MAX_S = 600  # longest wait between attempts to close a finished day
 
 
 def _today_utc() -> str:
@@ -130,11 +133,25 @@ class DepthRecorder:
         # worker threads, which outlive a cancelled task, so the exclusion has
         # to be a thread lock rather than an asyncio one.
         self._io_lock = threading.Lock()
-        # UTC date whose fragments are still accumulating.
+        # UTC date before which every day is known to be closed (None until
+        # the first sweep after startup has succeeded).
         self._open_date: str | None = None
+        # Rows close() could not write; non-zero means the stop lost data.
+        self.unwritten_rows = 0
+        self._last_ts: dict[str, int] = {}
+        # Snapshots discarded because the buffer overflowed (per symbol).
+        self.overflow_dropped = {s: 0 for s in self.symbols}
 
     def _on_depth(self, symbol: str, data: dict) -> None:
+        # timestamp_ms identifies a row: rows with the same value are merged
+        # into one. Two snapshots handled in the same millisecond (frames that
+        # arrived together, or a loop that was briefly busy) would collapse,
+        # so each one is stamped at least 1 ms after the previous. A clock
+        # stepped back by more than a second is left alone rather than chased.
         ts = int(time.time() * 1000)
+        last = self._last_ts.get(symbol, 0)
+        if last - 1000 < ts <= last:
+            ts = last + 1
         bids = [[float(p), float(q)] for p, q in (data.get("b", []) or [])[:20]]
         asks = [[float(p), float(q)] for p, q in (data.get("a", []) or [])[:20]]
         if not validate_book(bids, asks):
@@ -149,10 +166,25 @@ class DepthRecorder:
                     flush=True,
                 )
             return
-        self._depth_buf[symbol].append({
+        self._last_ts[symbol] = ts
+        buf = self._depth_buf[symbol]
+        buf.append({
             "timestamp_ms": ts, "bids": json.dumps(bids), "asks": json.dumps(asks),
             "bid_depth": sum(q for _, q in bids), "ask_depth": sum(q for _, q in asks),
         })
+        # Normally a flush empties this every flush interval. It only grows
+        # this far if writes are stuck (a hung disk); without a bound the
+        # process would be killed for memory and lose everything it holds.
+        if len(buf) > 2 * MAX_BUFFER:
+            dropped = len(buf) - MAX_BUFFER
+            del buf[:dropped]
+            self.overflow_dropped[symbol] += dropped
+            print(
+                f"  [depth:{symbol}] ERROR: writes are not completing - dropped the "
+                f"{dropped} oldest buffered snapshots "
+                f"(total {self.overflow_dropped[symbol]}); these are lost",
+                flush=True,
+            )
 
     def _requeue(self, rows_by_symbol: dict[str, list[dict]]) -> None:
         """Put unwritten rows back in front of whatever arrived since."""
@@ -174,8 +206,12 @@ class DepthRecorder:
 
         The buffers are swapped for empty ones before the first ``await``, so
         snapshots that arrive during the write go to the new lists: none is
-        lost and none is written twice. Rows whose write failed, or was
-        cancelled, go back to the front of the buffer for the next flush.
+        lost and none is written twice. Rows whose write failed go back to the
+        front of the buffer for the next flush.
+
+        A worker thread cannot be interrupted. If this task is cancelled
+        mid-write it waits for the thread to finish before re-raising, so no
+        write is still in flight once ``_flush`` has returned or raised.
         """
         async with self._flush_lock:
             taken: dict[str, list[dict]] = {}
@@ -186,24 +222,34 @@ class DepthRecorder:
             self._last_flush = time.time()
             if not taken:
                 return
-            # write_depth_fragments empties the entries it wrote. If this task
-            # is cancelled the worker thread keeps running, so `taken` cannot
-            # be trusted then; requeue from this copy instead. Rows the thread
-            # did write get written again later, and compaction de-duplicates.
-            everything = dict(taken)
+            write = asyncio.ensure_future(
+                asyncio.to_thread(write_depth_fragments, taken, self._data_root)
+            )
             try:
-                await asyncio.to_thread(write_depth_fragments, taken, self._data_root)
-            except BaseException:
-                self._requeue(everything)
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        continue  # cancelled again: still wait for the thread
+                    except Exception:
+                        break
+                if not write.cancelled() and write.exception() is not None:
+                    print(f"  [flush:depth] ERROR: {write.exception()!r}", flush=True)
                 raise
-            self._requeue(taken)
+            finally:
+                # write_depth_fragments emptied the entries it wrote; what is
+                # left in `taken` was not written.
+                self._requeue(taken)
 
     def _locked(self, fn, *args):
         with self._io_lock:
             return fn(*args)
 
     async def _cleanup(self) -> None:
-        """Prune files older than retention_days (no-op if retention disabled)."""
+        """Remove dead tmp files; prune files older than retention_days if set."""
+        await asyncio.to_thread(self._locked, remove_stale_tmp, self._data_root)
         if self.retention_days is not None:
             await asyncio.to_thread(self._locked, prune_old, self._data_root, self.retention_days)
         self._last_cleanup = time.time()
@@ -225,7 +271,9 @@ class DepthRecorder:
             datetime.strptime(today, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
         )
         unwritten = [
-            s for s, rows in self._depth_buf.items() if rows and rows[0]["timestamp_ms"] < midnight_ms
+            s
+            for s, rows in self._depth_buf.items()
+            if any(r["timestamp_ms"] < midnight_ms for r in rows)
         ]
         if failed or left or unwritten:
             print(
@@ -246,46 +294,70 @@ class DepthRecorder:
                 print(f"  [flush:depth] ERROR: {type(e).__name__}: {e}", flush=True)
 
     async def _rollover_loop(self, poll_s: float = _ROLLOVER_POLL_S) -> None:
-        """Compact finished days when the UTC date changes.
+        """Close finished days: once at startup, then at each UTC date change.
 
-        ``_open_date`` only advances once every earlier day is fully closed,
-        so a failure is retried on the next poll instead of a day later. All
-        earlier dates are swept, not just yesterday, in case the process was
-        suspended across more than one midnight.
+        The first pass, right after startup, merges what a previous run left
+        behind for days that are already over. It runs here, in the
+        background, so that a restart reconnects at once instead of waiting
+        for a merge.
+
+        ``_open_date`` is the date up to which every earlier day is known to
+        be closed. It only advances when a pass leaves nothing outstanding, so
+        a failure - at startup or at a date change - is retried instead of
+        waiting a day. All earlier dates are swept, not just yesterday, in
+        case the process was suspended across more than one midnight. Retries
+        back off, up to ``_ROLLOVER_RETRY_MAX_S``, so a day that cannot be
+        closed (a file that can be neither read nor moved) does not turn into
+        a busy loop.
         """
-        self._open_date = _today_utc()
+        failures = 0
         while True:
-            await asyncio.sleep(poll_s)
             today = _today_utc()
-            if today == self._open_date:
-                continue
-            try:
-                if await self._close_past_days(today):
+            if today != self._open_date:
+                try:
+                    closed = await self._close_past_days(today)
+                except Exception as e:
+                    closed = False
+                    print(
+                        f"  [compact:depth] ERROR: closing days before {today} failed "
+                        f"({type(e).__name__}: {e})",
+                        flush=True,
+                    )
+                if closed:
                     self._open_date = today
-            except Exception as e:
-                print(
-                    f"  [compact:depth] ERROR: day rollover failed "
-                    f"({type(e).__name__}: {e}) - retrying in {poll_s}s",
-                    flush=True,
-                )
+                    failures = 0
+                else:
+                    failures += 1
+            await asyncio.sleep(
+                min(poll_s * 2 ** min(failures, 10), max(poll_s, _ROLLOVER_RETRY_MAX_S))
+            )
 
     async def _cleanup_loop(self) -> None:
+        """Prune at startup, then hourly."""
         while True:
-            await asyncio.sleep(_CLEANUP_INTERVAL_S)
             try:
                 await self._cleanup()
             except Exception as e:
                 print(f"  [cleanup] ERROR: {type(e).__name__}: {e}", flush=True)
+            await asyncio.sleep(_CLEANUP_INTERVAL_S)
 
-    async def close(self) -> None:
-        """Flush what is buffered and compact every pending day, today included.
+    async def close(self) -> int:
+        """Write what is still buffered. Returns the number of rows it could not write.
 
-        After a clean stop each recorded day is a single canonical file. After
-        a crash the fragments are still on disk and the next start (or the
-        next day change) merges them.
+        Today's fragments are left as fragments. Merging them here would keep
+        the process alive, already disconnected, for as long as the merge
+        takes, and every second of that is depth that is never recorded. They
+        are merged when the UTC date changes, by this process or the next one.
         """
         await self._flush()
-        await self._compact(None)
+        self.unwritten_rows = sum(len(rows) for rows in self._depth_buf.values())
+        if self.unwritten_rows:
+            print(
+                f"  [flush:depth] ERROR: stopping with {self.unwritten_rows} rows that could "
+                f"not be written - these snapshots are lost",
+                flush=True,
+            )
+        return self.unwritten_rows
 
     async def _connect_ws(self, symbol: str, stream: str, handler, label: str) -> None:
         import websockets
@@ -305,7 +377,7 @@ class DepthRecorder:
                 await asyncio.sleep(5)
 
     async def run(self) -> None:
-        """Record until cancelled, then flush and compact (see :meth:`close`)."""
+        """Record until cancelled, then write what is buffered (see :meth:`close`)."""
         print(f"DepthRecorder: {len(self.symbols)} symbols x depth20@100ms")
         print(f"  depth -> {self._data_root}")
         if self.retention_days is not None:
@@ -313,24 +385,15 @@ class DepthRecorder:
         else:
             print("  retention disabled (files kept forever)")
 
-        # Prune on start, then merge fragments a previous run left behind for
-        # days that are already over.
-        await self._cleanup()
-        attempted, failed = await self._compact(_today_utc())
-        if attempted:
-            print(
-                f"  [compact:depth] startup: {attempted} unfinished day(s) found, "
-                f"{failed} failed",
-                flush=True,
-            )
-
+        # Connections first: pruning and merging what a previous run left
+        # behind happen in the background tasks, not ahead of recording.
         tasks = [
+            asyncio.create_task(self._connect_ws(s, "depth20@100ms", self._on_depth, "depth"))
+            for s in self.symbols
+        ] + [
             asyncio.create_task(self._flush_loop()),
             asyncio.create_task(self._rollover_loop()),
             asyncio.create_task(self._cleanup_loop()),
-        ] + [
-            asyncio.create_task(self._connect_ws(s, "depth20@100ms", self._on_depth, "depth"))
-            for s in self.symbols
         ]
         try:
             await asyncio.gather(*tasks)
